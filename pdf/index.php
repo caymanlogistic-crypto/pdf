@@ -2,174 +2,60 @@
 ini_set('display_errors', 1);
 error_reporting(E_ALL);
 
-// Подключаем конфиг БД
 require_once __DIR__ . '/../config.php';
-
-include ("include/dadata.php");
-
-function customJsonEncode($data, $indent = 0) {
-    $sp = str_repeat('  ', $indent);
-    $sp2 = str_repeat('  ', $indent + 1);
-    
-    if (is_null($data)) return 'null';
-    if (is_bool($data)) return $data ? 'true' : 'false';
-    if (is_int($data)) return (string)$data;
-    
-    if (is_float($data)) {
-        $s = sprintf('%.10f', $data);
-        $s = rtrim($s, '0');
-        $s = rtrim($s, '.');
-        return $s;
-    }
-    
-    if (is_string($data)) {
-        return json_encode($data, JSON_UNESCAPED_UNICODE);
-    }
-    
-    if (is_array($data)) {
-        $isList = array_keys($data) === range(0, count($data) - 1);
-        if (empty($data)) return $isList ? '[]' : '{}';
-        
-        $items = [];
-        foreach ($data as $k => $v) {
-            $val = customJsonEncode($v, $indent + 1);
-            if ($isList) {
-                $items[] = $sp2 . $val;
-            } else {
-                $key = json_encode((string)$k, JSON_UNESCAPED_UNICODE);
-                $items[] = $sp2 . $key . ': ' . $val;
-            }
-        }
-        
-        if ($isList) {
-            return "[\n" . implode(",\n", $items) . "\n" . $sp . "]";
-        } else {
-            return "{\n" . implode(",\n", $items) . "\n" . $sp . "}";
-        }
-    }
-    
-    return 'null';
-}
+require_once __DIR__ . '/include/dadata.php';
+require_once __DIR__ . '/include/Support/JsonFormatter.php';
+require_once __DIR__ . '/include/Services/PdfWorkerService.php';
+require_once __DIR__ . '/include/Services/FkkoService.php';
 
 $result = null;
 $error = null;
 $parsedData = null;
 
-/**
- * Исправить названия отходов через БД
- */
-function fixWasteNamesInResult($data) {
-    global $dbConfig;
-    
-    static $codeCache = [];
-    
-    if (!isset($data['items']) || !is_array($data['items'])) {
-        return $data;
+function markFkkoUnavailable(array $data): array
+{
+    foreach ($data['items'] ?? [] as &$item) {
+        $currentName = $item['наименование отхода'] ?? '';
+        $item['наименование отхода'] = $currentName . ' [ERROR: БД недоступна]';
+        $item['fkko_found'] = false;
     }
-    
-    try {
-        $pdo = new PDO(
-            "mysql:host={$dbConfig['host']};dbname={$dbConfig['dbname']};charset=utf8mb4",
-            $dbConfig['username'],
-            $dbConfig['password'],
-            [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
-            ]
-        );
-        
-        foreach ($data['items'] as &$item) {
-            $code = isset($item['код ФККО']) ? trim((string)$item['код ФККО']) : '';
-            $currentName = isset($item['наименование отхода']) ? $item['наименование отхода'] : '';
-            
-            if (empty($code)) {
-                $item['наименование отхода'] = $currentName . ' [ERROR: код ФККО отсутствует]';
-                $item['fkko_found'] = false;
-                continue;
-            }
-            
-            if (!isset($codeCache[$code])) {
-                $stmt = $pdo->prepare("SELECT name FROM fkko WHERE code = ?");
-                $stmt->execute([$code]);
-                $row = $stmt->fetch();
-                $codeCache[$code] = $row ? $row['name'] : null;
-            }
-            
-            $correctName = $codeCache[$code];
-            if ($correctName) {
-                $item['наименование отхода'] = $correctName;
-                $item['fkko_found'] = true;
-            } else {
-                $item['наименование отхода'] = $currentName . ' [ERROR: код ' . $code . ' не найден в справочнике ФККО]';
-                $item['fkko_found'] = false;
-            }
-        }
-        
-    } catch (PDOException $e) {
-        error_log("DB Error: " . $e->getMessage());
-        foreach ($data['items'] as &$item) {
-            $currentName = isset($item['наименование отхода']) ? $item['наименование отхода'] : '';
-            $item['наименование отхода'] = $currentName . ' [ERROR: БД недоступна]';
-            $item['fkko_found'] = false;
-        }
-    }
-    
+
     return $data;
 }
 
-// Обработка POST запроса
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!isset($_FILES['pdf']) || $_FILES['pdf']['error'] !== UPLOAD_ERR_OK) {
-        $error = "Файл не выбран или ошибка загрузки";
+        $error = 'Файл не выбран или ошибка загрузки';
     } else {
         $file = $_FILES['pdf']['tmp_name'];
-        
-        $python = __DIR__ . '/venv/bin/python';
-        $worker = __DIR__ . '/include/worker.py';
-        
-        if (!file_exists($python)) {
-            $error = "Python не найден: " . $python;
-        } elseif (!file_exists($worker)) {
-            $error = "Worker не найден: " . $worker;
-        } else {
-            $cmd = sprintf('%s %s %s 2>&1', escapeshellarg($python), escapeshellarg($worker), escapeshellarg($file));
-            
-            $output = [];
-            $returnVar = 0;
-            exec($cmd, $output, $returnVar);
-            
-            if ($returnVar !== 0) {
-                $error = "Ошибка Python:\n" . implode("\n", $output);
-            } else {
-                $rawOutput = implode("\n", $output);
-                
-                if (preg_match('/\{.*\}/s', $rawOutput, $matches)) {
-                    $jsonString = $matches[0];
-                    $data = json_decode($jsonString, true);
-                    
-                    if ($data && is_array($data)) {
-                        // ★★★★★ ДОБАВЛЯЕМ ЮРИДИЧЕСКИЙ АДРЕС В КОНЕЦ МАССИВА ★★★★★
-                        if (!isset($data['document'])) {
-                            $data['document'] = [];
-                        }
-                        // Добавляем поле в конец (не нарушая порядок отображения)
-                        $data['document']['Юридический адрес'] = getLegalAddressByINN($data['document']['ИНН']);
-                        
-                        $data = fixWasteNamesInResult($data);
-                        
-                        $result = customJsonEncode($data);
-                        $parsedData = $data;
-                    } else {
-                        $error = "Ошибка декодирования JSON";
-                        $result = $jsonString;
-                        $parsedData = null;
-                    }
-                } else {
-                    $error = "JSON не найден в выводе Python";
-                    $result = $rawOutput;
-                    $parsedData = null;
-                }
+
+        $workerService = new PdfWorkerService(
+            __DIR__ . '/venv/bin/python',
+            __DIR__ . '/include/worker.py'
+        );
+
+        try {
+            $data = $workerService->run($file);
+
+            if (!isset($data['document'])) {
+                $data['document'] = [];
             }
+
+            $inn = $data['document']['ИНН'] ?? '';
+            $data['document']['Юридический адрес'] = getLegalAddressByINN((string)$inn);
+
+            try {
+                $fkkoService = new FkkoService($dbConfig);
+                $data = $fkkoService->apply($data);
+            } catch (PDOException $e) {
+                error_log('DB Error: ' . $e->getMessage());
+                $data = markFkkoUnavailable($data);
+            }
+
+            $result = customJsonEncode($data);
+            $parsedData = $data;
+        } catch (RuntimeException $e) {
+            $error = $e->getMessage();
         }
     }
 }
